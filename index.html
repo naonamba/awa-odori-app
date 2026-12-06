@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>ひとり阿波踊り</title>
+<style>
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:#fff;color:#222;font-family:system-ui,"Hiragino Sans","Yu Gothic",sans-serif;overflow:hidden}
+  #stage{position:fixed;inset:0;width:100%;height:100%;display:block}
+  #ui{position:fixed;left:0;right:0;bottom:0;padding:12px 14px calc(14px + env(safe-area-inset-bottom));
+      background:linear-gradient(rgba(255,255,255,0),#fff 40%);display:flex;flex-direction:column;gap:8px;align-items:center}
+  #row{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
+  button,label.btn{background:#e8453c;color:#fff;border:0;border-radius:999px;padding:11px 18px;font-size:15px;font-weight:600;cursor:pointer}
+  button.sub,label.btn{background:#3b4a8f}
+  button.on{background:#2a9d5c}
+  input[type=file]{display:none}
+  #status{font-size:13px;opacity:.85;min-height:1.2em;text-align:center}
+  #manual{display:none;align-items:center;gap:8px;font-size:13px}
+  #manual input{width:180px}
+  audio{width:min(92vw,420px);height:34px;display:none}
+  #title{position:fixed;top:calc(10px + env(safe-area-inset-top));left:0;right:0;text-align:center;font-size:18px;letter-spacing:.3em;opacity:.8;pointer-events:none;color:#333}
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<div id="title">ひとり阿波踊り</div>
+<div id="ui">
+  <div id="status">音楽を聴かせると、その拍に合わせて踊ります</div>
+  <audio id="player" controls playsinline></audio>
+  <div id="manual"><span>テンポ</span><input id="bpm" type="range" min="60" max="180" value="110"><b id="bpmv">110</b></div>
+  <div id="row">
+    <button id="mic">🎤 マイクで聴く</button>
+    <label class="btn">🎵 曲ファイル<input id="file" type="file" accept="audio/*"></label>
+    <button id="demo" class="sub">手動テンポ</button>
+  </div>
+</div>
+
+<script>
+(() => {
+'use strict';
+const cv = document.getElementById('stage');
+const ctx = cv.getContext('2d');
+const $ = id => document.getElementById(id);
+const statusEl = $('status');
+
+/* ---------- 画面サイズ ---------- */
+let W, H, DPR;
+function resize(){
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  cv.width = W*DPR; cv.height = H*DPR;
+}
+addEventListener('resize', resize); resize();
+
+/* ---------- 音声解析 / ビート検出 ---------- */
+let actx=null, analyser=null, freq=null, srcNode=null, micStream=null;
+let mode='idle';            // idle | mic | file | manual
+let level=0;                // 0..1 音量(スムージング済み)
+let bass=0;                 // 低音の強さ
+let lastOnset=-10, intervals=[], beatPeriod=0.55; // 秒
+let phase=0;                // 拍数で進む位相
+let flash=0;                // 拍の瞬間に光る
+let prevSpec=null, fluxHist=[];
+const now = () => performance.now()/1000;
+
+function ensureAudio(){
+  if(actx) { if(actx.state==='suspended') actx.resume(); return; }
+  actx = new (window.AudioContext||window.webkitAudioContext)();
+  analyser = actx.createAnalyser();
+  analyser.fftSize = 1024;
+  analyser.smoothingTimeConstant = 0.3;
+  freq = new Uint8Array(analyser.frequencyBinCount);
+}
+function disconnectSrc(){
+  if(srcNode){ try{srcNode.disconnect();}catch(e){} srcNode=null; }
+  if(micStream){ micStream.getTracks().forEach(t=>t.stop()); micStream=null; }
+  try{analyser.disconnect();}catch(e){}
+}
+function setMode(m, msg){
+  mode = m; statusEl.textContent = msg;
+  $('mic').classList.toggle('on', m==='mic');
+  $('demo').classList.toggle('on', m==='manual');
+  $('manual').style.display = m==='manual' ? 'flex':'none';
+  $('player').style.display = m==='file' ? 'block':'none';
+  intervals=[]; prevSpec=null; fluxHist=[];
+}
+
+$('mic').onclick = async () => {
+  if(mode==='mic'){ disconnectSrc(); setMode('idle','止めました'); return; }
+  if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
+    statusEl.textContent='マイクが使えません(https か localhost で開いてください)'; return;
+  }
+  try{
+    ensureAudio(); disconnectSrc(); $('player').pause();
+    micStream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+    srcNode = actx.createMediaStreamSource(micStream);
+    srcNode.connect(analyser);               // マイクは出力に繋がない(ハウリング防止)
+    setMode('mic','🎤 聴いています… 音楽を流してください');
+  }catch(e){ statusEl.textContent='マイクの許可が必要です'; }
+};
+
+let mediaSrcMade=false;
+$('file').onchange = e => {
+  const f = e.target.files[0]; if(!f) return;
+  ensureAudio(); disconnectSrc();
+  const p = $('player'); p.src = URL.createObjectURL(f);
+  if(!mediaSrcMade){ srcNode = actx.createMediaElementSource(p); mediaSrcMade=true; window._ms = srcNode; }
+  srcNode = window._ms; srcNode.connect(analyser); analyser.connect(actx.destination);
+  setMode('file','🎵 '+f.name);
+  p.play().catch(()=>{});
+};
+$('demo').onclick = () => {
+  if(mode==='manual'){ setMode('idle','止めました'); return; }
+  $('player').pause();
+  if(actx) disconnectSrc();
+  setMode('manual','手動テンポで踊ります'); beatPeriod = 60/$('bpm').value;
+};
+$('bpm').oninput = e => { $('bpmv').textContent=e.target.value; beatPeriod = 60/e.target.value; };
+
+function median(a){ const s=[...a].sort((x,y)=>x-y); return s[s.length>>1]; }
+
+function registerBeat(t){
+  const dt = t - lastOnset;
+  lastOnset = t; flash = 1;
+  if(dt>0.25 && dt<2.0){
+    // 倍・半分のテンポを 0.35〜0.9秒(約67〜170BPM)に折りたたむ
+    let d = dt; while(d<0.35) d*=2; while(d>0.9) d/=2;
+    intervals.push(d); if(intervals.length>10) intervals.shift();
+    if(intervals.length>=3){
+      const m = median(intervals);
+      beatPeriod += (m - beatPeriod)*0.25;
+    }
+  }
+  // 位相を一番近い整数拍へ寄せる(拍に同期)
+  const target = Math.round(phase);
+  phase += (target - phase)*0.45;
+}
+
+function analyse(dt, t){
+  if(mode==='manual'){ level += (0.8-level)*0.1; return; }
+  if(!analyser || (mode!=='mic' && mode!=='file')){ level *= 0.95; return; }
+  analyser.getByteFrequencyData(freq);
+  const n = freq.length;                     // 512 bins
+  const hz = actx.sampleRate/analyser.fftSize;
+  const lo = Math.floor(40/hz), hi = Math.floor(250/hz);
+  let sum=0, tot=0, flux=0;
+  if(!prevSpec) prevSpec = new Float32Array(n);
+  for(let i=0;i<n;i++){
+    const v = freq[i]/255;
+    tot += v;
+    if(i>=lo && i<=hi){ sum+=v; }
+    if(i<Math.floor(2500/hz)){ const d=v-prevSpec[i]; if(d>0) flux+=d; }
+    prevSpec[i]=v;
+  }
+  const b = sum/Math.max(1,(hi-lo+1));
+  bass += (b-bass)*0.3;
+  const lv = tot/n*4;
+  level += (Math.min(1,lv)-level)*0.15;
+  fluxHist.push(flux); if(fluxHist.length>43) fluxHist.shift();
+  const avg = fluxHist.reduce((a,b)=>a+b,0)/fluxHist.length;
+  const thr = avg*1.5 + 0.4;
+  if(flux>thr && (t-lastOnset)>0.22 && level>0.04) registerBeat(t);
+}
+
+/* ---------- ポーズ(阿波踊り・女踊り: 2拍で1サイクル) ---------- */
+const lerp=(a,b,k)=>a+(b-a)*k;
+const ease=x=>x*x*(3-2*x);
+function pose(ph){
+  const k=((ph%2)+2)%2;
+  return {
+    s: Math.cos(Math.PI*k),                 // +1: 右手が上 / -1: 左手が上
+    f: ((ph%1)+1)%1,                        // 拍内の進み
+    idx: Math.floor(k),                     // 0:右足 1:左足が運ぶ
+    bob: 0.5+0.5*Math.cos(2*Math.PI*ph)     // 拍の頭で一番沈む
+  };
+}
+
+/* ---------- 描画 ---------- */
+const stars = Array.from({length:70},()=>({x:Math.random(),y:Math.random()*0.55,r:Math.random()*1.4+.3,p:Math.random()*6}));
+
+function drawBackground(t){
+  ctx.fillStyle='#ffffff'; ctx.fillRect(0,0,W,H);
+  const gy = H*0.72;
+  const sg=ctx.createRadialGradient(W/2,gy+4,5,W/2,gy+4,Math.min(W*.45,230));
+  sg.addColorStop(0,'rgba(0,0,0,.13)'); sg.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.save(); ctx.translate(0,gy+4); ctx.scale(1,.16); ctx.translate(0,-(gy+4));
+  ctx.fillStyle=sg; ctx.beginPath(); ctx.arc(W/2,gy+4,Math.min(W*.45,230),0,6.3); ctx.fill(); ctx.restore();
+  // 拍に合わせて広がる波紋
+  if(flash>0.02){
+    const r=Math.min(W*.42,200)*(1.15-flash*.7);
+    ctx.strokeStyle=`rgba(214,33,47,${flash*.35})`; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.ellipse(W/2,gy+4,r,r*.16,0,0,6.3); ctx.stroke();
+  }
+}
+
+/* ---------- 女踊りのダンサー ---------- */
+function stripes(pathFn, w, ang, c1, c2){
+  ctx.save(); ctx.beginPath(); pathFn(); ctx.clip();
+  ctx.fillStyle=c2; ctx.fillRect(-400,-500,800,900);
+  ctx.fillStyle=c1; ctx.rotate(ang);
+  for(let x=-400;x<400;x+=w*2) ctx.fillRect(x,-600,w,1200);
+  ctx.restore();
+}
+function seg(x0,y0,x1,y1,w,style){
+  ctx.lineCap='round'; ctx.strokeStyle=style; ctx.lineWidth=w;
+  ctx.beginPath(); ctx.moveTo(x0,y0); ctx.lineTo(x1,y1); ctx.stroke();
+}
+// 青海波+赤い花の柄を、いま作ったクリップ範囲に描く
+function waveFlower(x0,y0,x1,y1,seed){
+  ctx.fillStyle='#2d66b8'; ctx.fillRect(x0,y0,x1-x0,y1-y0);
+  ctx.strokeStyle='rgba(255,255,255,.85)'; ctx.lineWidth=1.4;
+  for(let r=0;r<3;r++) for(let c=-1;c<(x1-x0)/10+1;c++){
+    ctx.beginPath(); ctx.arc(x0+c*10+(r%2)*5, y0+4+r*6, 6, Math.PI, 0); ctx.stroke();
+  }
+  ctx.fillStyle='#d6212f';
+  const n=Math.max(2,Math.round((x1-x0)/14));
+  for(let i=0;i<n;i++){
+    const fx=x0+(i+.5)*(x1-x0)/n+Math.sin(seed+i)*3, fy=(y0+y1)/2+Math.cos(seed*2+i)*4;
+    for(let k=0;k<5;k++){ const a=k/5*6.28+i; ctx.beginPath(); ctx.arc(fx+Math.cos(a)*3.6,fy+Math.sin(a)*3.6,2.8,0,6.3); ctx.fill(); }
+    ctx.fillStyle='#fff'; ctx.beginPath(); ctx.arc(fx,fy,1.4,0,6.3); ctx.fill(); ctx.fillStyle='#d6212f';
+  }
+}
+
+function drawArm(sx,sy,a1,tot,side,t,wob,seed){
+  const L1=52,L2=46;
+  const ex=sx+Math.sin(a1)*L1, ey=sy+Math.cos(a1)*L1;
+  const hx=ex+Math.sin(tot)*L2, hy=ey+Math.cos(tot)*L2;
+  // 白い長袖(腕)
+  seg(sx,sy,ex,ey,13,'#cfccc6'); seg(sx,sy,ex,ey,11,'#f7f6f3');
+  seg(ex,ey,hx,hy,10,'#cfccc6'); seg(ex,ey,hx,hy,8,'#f7f6f3');
+  // たもと(ながい袖): 白地+裾に青海波と赤い花
+  const B2x=ex+side*12, B2y=ey+66+wob, A2x=sx+side*10, A2y=sy+44;
+  const sleevePath=()=>{
+    ctx.moveTo(sx-side*2,sy-4); ctx.lineTo(ex,ey);
+    ctx.quadraticCurveTo(ex+side*22,ey+30,B2x,B2y);
+    ctx.quadraticCurveTo((B2x+A2x)/2,B2y+10+wob*.4,A2x,A2y);
+    ctx.closePath();
+  };
+  ctx.save(); ctx.beginPath(); sleevePath(); ctx.clip();
+  ctx.fillStyle='#f8f7f4'; ctx.fillRect(-300,-400,600,800);
+  const top=Math.min(B2y,A2y)-24;
+  ctx.save(); ctx.beginPath();
+  ctx.rect(Math.min(sx,ex)-40,top+(Math.sin(t*3)*0),140,100); ctx.clip();
+  waveFlower(Math.min(sx,ex,B2x,A2x)-6, top, Math.max(sx,ex,B2x,A2x)+8, top+60, seed);
+  ctx.restore();
+  // 上部の赤い花(白地)
+  ctx.fillStyle='#d6212f';
+  const mx=(sx+ex)/2+side*7, my=(sy+ey)/2+14;
+  for(let k=0;k<5;k++){ const a=k/5*6.28; ctx.beginPath(); ctx.arc(mx+Math.cos(a)*4,my+Math.sin(a)*4,3,0,6.3); ctx.fill(); }
+  const sg=ctx.createLinearGradient(sx,sy,B2x,B2y);
+  sg.addColorStop(0,'rgba(0,0,0,.14)'); sg.addColorStop(.5,'rgba(255,255,255,.1)'); sg.addColorStop(1,'rgba(0,0,0,.14)');
+  ctx.fillStyle=sg; ctx.fillRect(-300,-400,600,800);
+  ctx.restore();
+  ctx.save(); ctx.beginPath(); sleevePath(); ctx.strokeStyle='rgba(60,50,45,.5)'; ctx.lineWidth=1; ctx.stroke(); ctx.restore();
+  // 手
+  ctx.save(); ctx.translate(hx,hy); ctx.rotate(-tot + Math.sin(t*9+seed)*0.12*level);
+  ctx.fillStyle='#f3d3b8'; ctx.strokeStyle='rgba(120,70,40,.5)'; ctx.lineWidth=.8;
+  ctx.beginPath(); ctx.ellipse(0,8,4.8,8.5,0,0,6.3); ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.ellipse(side*-4,4,2.2,5,side*0.5,0,6.3); ctx.fill();
+  ctx.strokeStyle='rgba(150,95,60,.55)';
+  for(const fx of [-2.4,0,2.4]){ ctx.beginPath(); ctx.moveTo(fx,10.5); ctx.lineTo(fx*1.3,16); ctx.stroke(); }
+  ctx.restore();
+}
+
+function drawFoot(x,lift,side){
+  ctx.save(); ctx.translate(x,-lift);
+  const tip=Math.min(1,lift/12);
+  ctx.rotate(side*0.35*tip);                       // 上げた足は外へ蹴り出す
+  ctx.fillStyle='#3a2318';                          // 下駄
+  ctx.beginPath(); if(ctx.roundRect) ctx.roundRect(-13,-4,26,4.5,2); else ctx.rect(-13,-4,26,4.5); ctx.fill();
+  const g=ctx.createLinearGradient(-10,0,10,0);
+  g.addColorStop(0,'#dcd8d2'); g.addColorStop(.5,'#ffffff'); g.addColorStop(1,'#cfcac2');
+  ctx.fillStyle=g; ctx.beginPath(); ctx.ellipse(0,-9,10.5,6,0,0,6.3); ctx.fill();
+  ctx.strokeStyle='#d6212f'; ctx.lineWidth=2.2;     // 赤い鼻緒
+  ctx.beginPath(); ctx.moveTo(-9,-8); ctx.lineTo(0,-12.5); ctx.lineTo(9,-8); ctx.stroke();
+  ctx.restore();
+}
+
+function drawDancer(t){
+  const S = Math.min(H*0.58/370, W*0.92/250);
+  const cx = W/2, groundY = H*0.72;
+  const P = pose(phase), s = P.s;
+  const amp = 0.6+0.4*Math.min(1, level*1.6 + (mode==='manual'?.4:0));
+
+  ctx.save();
+  ctx.translate(cx,groundY); ctx.scale(S,S);
+
+  const bob = P.bob*6*amp;
+  const hx  = s*6*amp;
+  const hipY= -150+bob;
+
+  // 足の運び: 偶数拍=右足、奇数拍=左足が膝を上げて蹴り出す
+  const liftAmt = Math.sin(Math.PI*P.f)*24*amp;
+  const liftR = P.idx===0 ? liftAmt : 0, liftL = P.idx===1 ? liftAmt : 0;
+  const footR=[hx+8+(liftR>0?liftR*.35:0), liftR], footL=[hx-8-(liftL>0?liftL*.35:0), liftL];
+
+  // --- 脚(上=ピンク / 下=赤い裾) ---
+  function leg(side, ft){
+    const hipx=hx+side*6, hy=hipY+8;
+    const ax=ft[0], ay=-14-ft[1];
+    const kx=hipx+side*(2+ft[1]*.25), ky=(hy+ay)/2 - ft[1]*.55;
+    seg(hipx,hy,kx,ky,27,'#b4577f'); seg(kx,ky,ax,ay,19,'#a8151f');
+    seg(hipx,hy,kx,ky,24,'#f0a6c0'); seg(kx,ky,ax,ay,16,'#e32636');
+    seg(kx,ky,ax,ay,5,'rgba(255,255,255,.12)');
+  }
+  // 長い裾(上=ピンク / 下=赤)。足が上がると裾もめくれる
+  {
+    const tl=[hx-21,hipY-8], tr=[hx+21,hipY-8];
+    const hl=[footL[0]-10-liftL*.2, -12-liftL*.7], hr=[footR[0]+10+liftR*.2, -12-liftR*.7];
+    const m=.45, kl=[lerp(tl[0],hl[0],m),lerp(tl[1],hl[1],m)], kr=[lerp(tr[0],hr[0],m),lerp(tr[1],hr[1],m)];
+    const pg=ctx.createLinearGradient(hx-22,0,hx+22,0);
+    pg.addColorStop(0,'#d780a2'); pg.addColorStop(.5,'#f6b3cb'); pg.addColorStop(1,'#d27a9c');
+    ctx.fillStyle=pg; ctx.beginPath(); ctx.moveTo(tl[0],tl[1]); ctx.lineTo(tr[0],tr[1]); ctx.lineTo(kr[0],kr[1]); ctx.lineTo(kl[0],kl[1]); ctx.closePath(); ctx.fill();
+    const rg=ctx.createLinearGradient(hx-22,0,hx+22,0);
+    rg.addColorStop(0,'#b81623'); rg.addColorStop(.5,'#ec2c3d'); rg.addColorStop(1,'#b01220');
+    ctx.fillStyle=rg; ctx.beginPath(); ctx.moveTo(kl[0],kl[1]); ctx.lineTo(kr[0],kr[1]); ctx.lineTo(hr[0],hr[1]);
+    ctx.quadraticCurveTo((hl[0]+hr[0])/2,Math.max(hl[1],hr[1])+6,hl[0],hl[1]); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle='rgba(90,10,20,.35)'; ctx.lineWidth=1; ctx.beginPath(); ctx.moveTo(hx,kl[1]); ctx.lineTo((hl[0]+hr[0])/2,(hl[1]+hr[1])/2+3); ctx.stroke();
+  }
+  if(liftL>0.5) leg(-1,footL); if(liftR>0.5) leg(1,footR);
+  drawFoot(footL[0],footL[1],-1); drawFoot(footR[0],footR[1],1);
+
+  // --- 上半身 ---
+  ctx.save();
+  ctx.translate(hx,hipY); ctx.rotate(s*0.045*amp);
+
+  // 腰まわり(青海波と赤い花の切り替え)
+  ctx.save(); ctx.beginPath();
+  ctx.moveTo(-21,-16); ctx.lineTo(21,-16); ctx.quadraticCurveTo(25,0,22,18); ctx.lineTo(-22,18); ctx.quadraticCurveTo(-25,0,-21,-16); ctx.clip();
+  waveFlower(-30,-18,30,22,1.7);
+  ctx.fillStyle='#f0a6c0'; ctx.beginPath(); ctx.moveTo(-30,22); ctx.lineTo(30,-4); ctx.lineTo(30,30); ctx.lineTo(-30,30); ctx.fill();
+  ctx.restore();
+  // ピンクの飾りひもと木の鈴
+  seg(19,6,19,38,1.4,'#c94b73');
+  ctx.fillStyle='#d9628a'; ctx.beginPath(); ctx.moveTo(16.5,34); ctx.lineTo(21.5,34); ctx.lineTo(23,50); ctx.lineTo(15,50); ctx.fill();
+  ctx.fillStyle='#b98b4a'; ctx.fillRect(16.5,18,5,8);
+
+  // 首
+  const ng=ctx.createLinearGradient(-7,0,7,0); ng.addColorStop(0,'#e1b08a'); ng.addColorStop(.5,'#f6d9bf'); ng.addColorStop(1,'#d9a982');
+  ctx.fillStyle=ng; ctx.fillRect(-6,-113,12,20);
+  ctx.fillStyle='rgba(120,60,40,.25)'; ctx.fillRect(-6,-113,12,5);
+
+  // 白い着物の胴
+  const bodyPath=()=>{
+    ctx.moveTo(-26,-95); ctx.lineTo(26,-95);
+    ctx.quadraticCurveTo(24,-66,21,-40); ctx.lineTo(-21,-40); ctx.quadraticCurveTo(-24,-66,-26,-95); ctx.closePath();
+  };
+  ctx.save(); ctx.beginPath(); bodyPath(); ctx.clip();
+  const wg=ctx.createLinearGradient(-26,0,26,0);
+  wg.addColorStop(0,'#dedbd5'); wg.addColorStop(.4,'#fbfaf8'); wg.addColorStop(1,'#d7d4ce');
+  ctx.fillStyle=wg; ctx.fillRect(-30,-100,60,70);
+  ctx.restore();
+  // 黒い衿(合わせ)
+  ctx.lineCap='butt'; ctx.lineJoin='round';
+  ctx.strokeStyle='#15151a'; ctx.lineWidth=9;
+  ctx.beginPath(); ctx.moveTo(-12,-98); ctx.lineTo(5,-58); ctx.stroke();
+  ctx.lineWidth=8;
+  ctx.beginPath(); ctx.moveTo(12,-98); ctx.lineTo(-3,-62); ctx.stroke();
+  // 帯揚げ(ピンク)と黒帯
+  ctx.fillStyle='#e993b3'; ctx.fillRect(-22,-50,44,9);
+  ctx.fillStyle='#c4547b'; ctx.fillRect(-22,-47,44,1.4);
+  const ob=ctx.createLinearGradient(-24,0,24,0);
+  ob.addColorStop(0,'#0b0b10'); ob.addColorStop(.5,'#2a2a33'); ob.addColorStop(1,'#0b0b10');
+  ctx.fillStyle=ob; ctx.fillRect(-23,-41,46,27);
+  seg(-23,-27,23,-27,3,'#e993b3');                  // 帯締め
+  ctx.fillStyle='rgba(255,255,255,.08)'; ctx.fillRect(-23,-41,46,5);
+
+  // --- 頭と編笠(笑顔が見える) ---
+  ctx.save();
+  ctx.translate(0,-100); ctx.rotate(-s*0.06*amp + 0.03); ctx.translate(0,100);
+  // 髪(うしろ)
+  ctx.fillStyle='#17101c';
+  ctx.beginPath(); ctx.ellipse(0,-136,21.5,25,0,0,6.3); ctx.fill();
+  // 顔
+  const fg=ctx.createLinearGradient(-18,0,18,0);
+  fg.addColorStop(0,'#e7bb97'); fg.addColorStop(.5,'#fbe3cf'); fg.addColorStop(1,'#e0b08a');
+  ctx.fillStyle=fg; ctx.beginPath(); ctx.ellipse(0,-131,17,21,0,0,6.3); ctx.fill();
+  // 眉・目
+  ctx.strokeStyle='#3a2a2a'; ctx.lineWidth=1.1; ctx.lineCap='round';
+  for(const ex of [-7,7]){ ctx.beginPath(); ctx.arc(ex,-135,5,Math.PI*1.2,Math.PI*1.8); ctx.stroke(); }
+  ctx.fillStyle='#2a1c1c';
+  for(const ex of [-7,7]){ ctx.beginPath(); ctx.ellipse(ex,-130.5,2.3,3,0,0,6.3); ctx.fill();
+    ctx.fillStyle='#fff'; ctx.beginPath(); ctx.arc(ex+.8,-131.6,.8,0,6.3); ctx.fill(); ctx.fillStyle='#2a1c1c'; }
+  // 頬・鼻・口
+  ctx.fillStyle='rgba(255,120,130,.35)';
+  ctx.beginPath(); ctx.ellipse(-11,-124,4,2.6,0,0,6.3); ctx.fill(); ctx.beginPath(); ctx.ellipse(11,-124,4,2.6,0,0,6.3); ctx.fill();
+  ctx.strokeStyle='rgba(150,90,60,.45)'; ctx.lineWidth=.9;
+  ctx.beginPath(); ctx.moveTo(0,-129); ctx.quadraticCurveTo(1.5,-125,-.5,-124.5); ctx.stroke();
+  ctx.fillStyle='#fff'; ctx.beginPath(); ctx.moveTo(-5.5,-120); ctx.quadraticCurveTo(0,-114,5.5,-120); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle='#c4344f'; ctx.lineWidth=1.8;
+  ctx.beginPath(); ctx.moveTo(-6,-120.5); ctx.quadraticCurveTo(0,-113.5,6,-120.5); ctx.stroke();
+  // 髪(耳まわり)
+  ctx.fillStyle='#17101c';
+  ctx.beginPath(); ctx.ellipse(-17.5,-128,3,10,.08,0,6.3); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(17.5,-128,3,10,-.08,0,6.3); ctx.fill();
+
+  // 編笠
+  const hatPath=()=>{
+    ctx.moveTo(-25,-145); ctx.quadraticCurveTo(0,-137,24,-148);
+    ctx.quadraticCurveTo(22,-190,-5,-218); ctx.quadraticCurveTo(-23,-188,-25,-145); ctx.closePath();
+  };
+  ctx.save(); ctx.beginPath(); hatPath(); ctx.clip();
+  const hg=ctx.createLinearGradient(-25,-210,25,-140);
+  hg.addColorStop(0,'#e6cb92'); hg.addColorStop(.5,'#cdaa6b'); hg.addColorStop(1,'#98743c');
+  ctx.fillStyle=hg; ctx.fillRect(-40,-225,80,95);
+  ctx.strokeStyle='rgba(70,45,15,.38)'; ctx.lineWidth=.8;
+  for(let i=-8;i<=8;i++){ ctx.beginPath(); ctx.moveTo(-5,-218); ctx.lineTo(i*4.4,-135); ctx.stroke(); }
+  ctx.strokeStyle='rgba(255,238,195,.3)';
+  for(let r=0;r<8;r++){ const y=-212+r*9; ctx.beginPath(); ctx.moveTo(-40,y+8); ctx.quadraticCurveTo(-5,y-9,52,y+8); ctx.stroke(); }
+  const sh=ctx.createLinearGradient(0,-156,0,-138);
+  sh.addColorStop(0,'rgba(30,15,5,0)'); sh.addColorStop(1,'rgba(30,15,5,.5)');
+  ctx.fillStyle=sh; ctx.fillRect(-40,-156,80,20);
+  ctx.restore();
+  ctx.strokeStyle='#4a331a'; ctx.lineWidth=1.5; ctx.beginPath(); hatPath(); ctx.stroke();
+  ctx.restore(); // 頭
+
+  // --- 腕(両手を高く、交互に高さを変える) ---
+  const wR = ease((1+s)/2), wL = ease((1-s)/2);
+  const flick = Math.sin(2*Math.PI*phase)*0.07;
+  const aR1=lerp(1.95,2.45,wR), tR=lerp(3.45,3.1,wR)+flick;
+  const aL1=lerp(1.95,2.45,wL), tL=lerp(3.45,3.1,wL)-flick;
+  const wob = Math.sin(t*6)*3*level;
+  drawArm(-23,-92,-aL1,-tL,-1,t,wob,2.1);
+  drawArm( 23,-92, aR1, tR, 1,t,wob,5.3);
+
+  ctx.restore(); // 上半身
+  ctx.restore(); // 全体
+}
+
+/* ---------- メインループ ---------- */
+let last = now();
+function frame(){
+  const t = now(), dt = Math.min(0.05, t-last); last = t;
+
+  if(mode==='manual'){
+    // 手動: 一定テンポ
+    phase += dt/beatPeriod;
+    if(Math.floor(phase) !== Math.floor(phase - dt/beatPeriod)) flash = 1;
+  } else if(mode==='mic' || mode==='file'){
+    analyse(dt,t);
+    // 最近ビートが来ていれば検出テンポで進行、途絶えたら緩やかに減速
+    const since = t - lastOnset;
+    const speed = since < 2.5 ? 1 : Math.max(0, 1 - (since-2.5)/2);
+    phase += dt/beatPeriod * speed;
+  } else {
+    level *= 0.95;
+    phase += dt/0.7*0.25;       // 待機中はゆっくり揺れる
+  }
+  flash *= Math.pow(0.001, dt);
+
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  drawBackground(t);
+  drawDancer(t);
+
+  // BPM表示
+  if(mode!=='idle'){
+    ctx.fillStyle='rgba(40,40,60,.8)'; ctx.font='600 14px system-ui'; ctx.textAlign='left';
+    ctx.fillText('♪ '+Math.round(60/beatPeriod)+' BPM', 14, 26+ (window.visualViewport?0:0));
+    // 音量バー
+    ctx.fillStyle='rgba(0,0,0,.12)'; ctx.fillRect(14,36,80,5);
+    ctx.fillStyle='#e8453c'; ctx.fillRect(14,36,80*Math.min(1,level),5);
+  }
+  requestAnimationFrame(frame);
+}
+frame();
+})();
+</script>
+</body>
+</html>
